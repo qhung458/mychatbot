@@ -37,12 +37,12 @@ Không chạy nhiều worker hoặc nhiều server dùng chung file SQLite; bả
 Không có key vẫn mở được giao diện, tạo/mở/tìm chat. Nút Gửi bị khóa; bộ đếm ô nhập có dấu `≈`
 và chỉ là ước lượng UTF-8, không phải token Gemini. Không có phản hồi AI giả.
 
-## Quy tắc 1.500 token
+## Quy tắc 2.000 token
 
-Mỗi chat mới có **1.500 token** và lịch sử rỗng:
+Mỗi chat mới có **2.000 token** và lịch sử rỗng:
 
 ```text
-còn lại = 1.500 − tổng token tin nhắn mới − tổng output (gồm thinking)
+còn lại = 2.000 − tổng token tin nhắn mới − tổng output (gồm thinking)
 ```
 
 - **Ô trên:** ngân sách còn lại của chat đang chọn.
@@ -51,10 +51,10 @@ còn lại = 1.500 − tổng token tin nhắn mới − tổng output (gồm th
   trước khi chấp nhận gửi, không tin con số từ trình duyệt.
 - Lịch sử cũ được gửi lại cho Gemini để giữ ngữ cảnh, **không trừ lại vào quỹ luyện tập**.
   Lượng token Google tính cho một API request khác với quỹ này.
-- System prompt được lưu riêng cho từng chat tại lúc tạo, **không trừ vào quỹ 1.500**.
+- System prompt được lưu riêng cho từng chat tại lúc tạo, **không trừ vào quỹ 2.000**.
   Đây là quy tắc mô phỏng, chưa xác minh BTC có tính system prompt/thinking như vậy không.
-- Ví dụ: gửi 300 token, model dùng 500 output token → còn 700. Lượt sau gửi 200 →
-  `max_output_tokens=500`; không gửi yêu cầu sinh với hạn mức lớn hơn rồi mới cắt giao diện.
+- Ví dụ: gửi 300 token, model dùng 500 output token → còn 1.200. Lượt sau gửi 200 →
+  `max_output_tokens=1000`; không gửi yêu cầu sinh với hạn mức lớn hơn rồi mới cắt giao diện.
 - Backend giữ chỗ toàn bộ phần output còn lại, chống gửi song song hoặc gửi lặp để vượt ngân sách.
 - `max_output_tokens` được truyền trực tiếp cho Gemini trước lúc sinh. Khi nhận `MAX_TOKENS` hoặc
   usage đạt giới hạn, đóng stream. Phản hồi có thể dừng giữa câu/code; hết token thì khóa chat.
@@ -67,13 +67,19 @@ còn lại = 1.500 − tổng token tin nhắn mới − tổng output (gồm th
 
 ### Dừng giữa chừng, mất kết nối, khởi động lại
 
-Nút **Dừng** gửi yêu cầu về backend: hủy tác vụ đọc đang chờ và đóng stream upstream, không chỉ ngừng
-hiệu ứng chữ trên màn hình. Việc hủy kết nối không có nghĩa ta biết chính xác thời điểm máy chủ Google
-dừng xử lý. Giới hạn cứng vẫn do `max_output_tokens` trên yêu cầu ban đầu đảm nhiệm.
+Web hiển thị câu trả lời sau khi nhận trọn phản hồi từ Gemini. Nếu Gemini trả 503 trước khi có phản hồi,
+web đợi một giây rồi thử lại một lần với cùng giới hạn output. Mỗi lần gọi sinh được ghi riêng trong bộ đếm API.
+Nút **Dừng** hủy tác vụ chờ Gemini trên máy local. Máy chủ Google có thể vẫn đang xử lý yêu cầu,
+với giới hạn `max_output_tokens` đã gửi từ đầu.
 
-Nếu dừng/ngắt mạng trước khi có usage cuối, ứng dụng **tính hết phần output đã giữ chỗ** để không hoàn nhầm
-token mà phía Google có thể đã sinh. Khi server bị tắt đột ngột, giữ nguyên reservation đã trừ và đánh dấu
-phản hồi gián đoạn khi mở lại. UI giải thích trường hợp này. Khi có usage cuối bình thường, hoàn phần chưa dùng.
+Nếu lượt sinh bị lỗi hoặc dừng, chưa nhận chữ nào và chưa có output usage, ứng dụng hoàn token của lượt đó và
+đưa câu hỏi về ô nhập để gửi lại. Stream kết thúc rỗng cũng được xử lý như một lượt lỗi.
+Khi thiếu usage cuối, web dùng ước lượng cục bộ `ceil(len(text.encode("utf-8"))/4)`,
+không thấp hơn output usage đã nhận, và hoàn phần giữ chỗ còn dư. Giao diện lưu nhãn ước lượng.
+Đây không phải tokenizer Gemini và không đo được thinking ẩn hoặc output phía Google chưa gửi tới máy.
+Khôi phục sau sự cố server áp dụng cùng quy tắc từ checkpoint đã lưu;
+câu hỏi đã lưu vẫn tính token đầu vào. Đây là quy tắc ngân sách luyện tập của web, không hoàn quota
+hay token đã xử lý ở phía Google. Khi có usage cuối bình thường, hoàn phần output chưa dùng.
 
 ## Chi phí
 
@@ -116,7 +122,7 @@ Chỉ nghe `127.0.0.1`; không cấu hình để công khai ra mạng hoặc là
 |---|---|
 | `GET /api/config` | Trạng thái cấu hình không chứa key |
 | `GET /api/chats` | Danh sách và số dư |
-| `POST /api/chats` | Tạo chat 1.500 token |
+| `POST /api/chats` | Tạo chat 2.000 token |
 | `GET /api/chats/{id}` | Nội dung của một chat |
 | `POST /api/tokens` | Đếm `{ "text": "..." }`, không trừ quỹ |
 | `POST /api/chats/{id}/messages` | Nhận text và trả SSE `start/delta/usage/error/done` |

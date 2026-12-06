@@ -50,29 +50,26 @@ class Gemini:
     async def stream(self, history, text, allowance, prompt):
         contents = [types.Content(role=r['role'], parts=[types.Part(text=r['text'])]) for r in history]
         contents.append(types.Content(role='user', parts=[types.Part(text=text)]))
-        stream = await self.client.aio.models.generate_content_stream(
+        # A single response keeps partial text from a failed Gemini stream out
+        # of chat history while the local SSE channel still supports Stop.
+        response = await self.client.aio.models.generate_content(
             model=self.model, contents=contents,
             config=self.generation_config(allowance, prompt),
         )
-        try:
-            async for response in stream:
-                text_parts = []
-                finish = None
-                for candidate in response.candidates or []:
-                    if candidate.content:
-                        for part in candidate.content.parts or []:
-                            if part.text and not part.thought:
-                                text_parts.append(part.text)
-                    if candidate.finish_reason:
-                        finish = candidate.finish_reason.value
-                usage = response.usage_metadata
-                used = None
-                if usage is not None:
-                    # Output budget includes private thinking, not re-sent prompt/history.
-                    used = (usage.candidates_token_count or 0) + (usage.thoughts_token_count or 0)
-                yield Chunk(text=''.join(text_parts), output_tokens=used, finish=finish)
-        finally:
-            await stream.aclose()
+        text_parts = []
+        finish = None
+        for candidate in response.candidates or []:
+            if candidate.content:
+                for part in candidate.content.parts or []:
+                    if part.text and not part.thought:
+                        text_parts.append(part.text)
+            if candidate.finish_reason:
+                finish = candidate.finish_reason.value
+        usage = response.usage_metadata
+        used = None
+        if usage is not None and usage.candidates_token_count is not None:
+            used = usage.candidates_token_count + (usage.thoughts_token_count or 0)
+        yield Chunk(text=''.join(text_parts), output_tokens=used, finish=finish)
 
     async def close(self):
         await self.client.aio.aclose()
@@ -81,8 +78,12 @@ class Gemini:
 def public_error(error):
     """Do not put provider error bodies (possibly request text/key) into UI/logs."""
     code = getattr(error, 'code', None)
+    if isinstance(error, TimeoutError) or 'timeout' in type(error).__name__.lower():
+        return 'Gemini phản hồi quá thời gian chờ. Anh có thể gửi lại câu hỏi.'
     if code == 429:
         return 'Hết hạn mức miễn phí hoặc gửi quá nhanh. Hãy thử lại sau; ứng dụng không chuyển gói trả phí.'
+    if code == 503:
+        return 'Dịch vụ Gemini tạm thời không khả dụng (503). Anh thử gửi lại sau ít phút.'
     if code in (401, 403):
         return 'API key không hợp lệ hoặc project chưa được phép dùng model. Kiểm tra Google AI Studio.'
     if code == 404:

@@ -39,7 +39,7 @@ function notice(text, error = false) {
   $('notice').textContent = text; $('notice').hidden = !text; $('notice').classList.toggle('error', error);
 }
 function chatBudget() {
-  return state.chat?.budget ?? state.config?.budget ?? 1500;
+  return state.chat?.budget ?? state.config?.budget ?? 2000;
 }
 function setRemaining(value) {
   const total = chatBudget();
@@ -110,7 +110,7 @@ function renderChats() {
     button.addEventListener('click', () => openChat(chat.id)); $('chatList').append(button);
   }
 }
-function makeMessage(role, text, status = 'complete') {
+function makeMessage(role, text, status = 'complete', estimated = false) {
   const article = document.createElement('article'); article.className = `message ${role}`;
   const avatar = document.createElement('div'); avatar.className = 'message-avatar';
   if (role === 'model') { const img = document.createElement('img'); img.src = '/static/logo.svg'; img.alt = ''; avatar.append(img); }
@@ -123,12 +123,13 @@ function makeMessage(role, text, status = 'complete') {
   body.append(heading, content); article.append(avatar, body);
   const notes = {budget:'Đã hết token — phản hồi dừng tại giới hạn.', stopped:'Đã dừng sinh theo yêu cầu.', interrupted:'Phản hồi bị gián đoạn khi server dừng.', error:'Phản hồi bị gián đoạn do lỗi kết nối.'};
   if (notes[status]) { const note = document.createElement('div'); note.className = 'message-state'; note.append(icon('alert'), document.createTextNode(notes[status])); body.append(note); }
+  if (estimated) { const note = document.createElement('div'); note.className = 'message-state'; note.textContent = 'Thiếu usage cuối: token của lượt này được ước lượng từ nội dung đã nhận; chưa biết thinking thực tế.'; body.append(note); }
   return {article, content};
 }
 function renderMessages() {
   const messages = state.chat?.messages || [];
   $('welcome').hidden = messages.length > 0; $('messages').hidden = messages.length === 0;
-  $('messages').replaceChildren(...messages.map(m => makeMessage(m.role, m.text, m.status).article));
+  $('messages').replaceChildren(...messages.map(m => makeMessage(m.role, m.text, m.status, m.tokens_estimated).article));
   setRemaining(state.chat?.remaining ?? chatBudget()); updateControls();
   $('conversation').scrollTop = $('conversation').scrollHeight;
 }
@@ -188,7 +189,7 @@ $('chatForm').addEventListener('submit', async e => {
   if (!state.chat) return;
   const chatId = state.chat.id;
   state.busy = true; notice(''); updateControls(); renderChats();
-  let accepted = false, replyText = '', completed = false, reply;
+  let accepted = false, replyText = '', completed = false, reply, providerError;
   try {
     const response = await fetch(`/api/chats/${chatId}/messages`, {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({text})});
     if (!response.ok) { const result = await response.json(); throw new Error(result.detail || 'Không thể gửi tin nhắn.'); }
@@ -205,17 +206,20 @@ $('chatForm').addEventListener('submit', async e => {
         replyText += data.text; reply.content.replaceChildren(renderMarkdown(replyText));
         if (nearBottom) $('conversation').scrollTop = $('conversation').scrollHeight;
       } else if (kind === 'usage') setRemaining(data.remaining);
-      else if (kind === 'error') notice(data.message, true);
+      else if (kind === 'error') { providerError = data.message; notice(providerError, true); }
       else if (kind === 'done') {
         completed = true; state.chat = data.chat;
-        if (data.uncertain) notice('Phản hồi đã dừng nhưng chưa có usage cuối. Phần output giữ chỗ được tính hết để bảo toàn giới hạn.');
+        if (data.retryable) {
+          $('messageInput').value = text;
+          notice(`${providerError || 'Lượt đã dừng trước khi có câu trả lời.'} Câu hỏi và token đã được khôi phục.`, Boolean(providerError));
+        } else if (data.uncertain) notice(`${providerError ? providerError + ' ' : ''} Thiếu usage cuối từ Gemini. Token của lượt này được ước lượng.`, Boolean(providerError));
         else if (data.status === 'budget') notice('Chat đã hết token. Tạo cuộc trò chuyện mới để tiếp tục.');
       }
     });
     if (!completed) throw new Error('Kết nối bị gián đoạn. Đang cập nhật lại trạng thái chat.');
   } catch (error) {
     notice(error.message, true);
-    if (!accepted) { $('messageInput').value = text; draftChanged(); }
+    if (!accepted || !replyText) { $('messageInput').value = text; draftChanged(); }
     try { state.chat = await api(`/api/chats/${chatId}`); } catch { /* Keep existing visible content. */ }
   } finally {
     state.busy = false; $('stopButton').disabled = false; $('stopButton').textContent = 'Dừng';

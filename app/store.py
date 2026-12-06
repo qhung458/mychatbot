@@ -9,6 +9,11 @@ from zoneinfo import ZoneInfo
 PACIFIC = ZoneInfo('America/Los_Angeles')
 
 
+def estimate_output(text, reported=0):
+    """Local practice fallback; not Gemini's tokenizer or hidden thinking usage."""
+    return max(reported or 0, (len(text.encode('utf-8')) + 3) // 4)
+
+
 class ChatError(Exception):
     def __init__(self, status: int, message: str):
         self.status = status
@@ -39,8 +44,17 @@ class Store:
                     PRIMARY KEY (day, model)
                 );
             ''')
-            # A killed server cannot know how much an upstream request generated.
-            # Reserved tokens stay consumed; do not silently refund uncertain usage.
+            columns = {r['name'] for r in db.execute('PRAGMA table_info(messages)')}
+            if 'tokens_estimated' not in columns:
+                db.execute('ALTER TABLE messages ADD COLUMN tokens_estimated INTEGER NOT NULL DEFAULT 0')
+            # Recover only active reservations. Preserve input charges and any
+            # reported output lower bound; estimate received text if usage was lost.
+            for row in db.execute('''SELECT m.id, m.chat_id, m.text, m.tokens, c.reserved
+                                     FROM messages m JOIN chats c ON c.id=m.chat_id
+                                     WHERE c.active=1 AND m.status='streaming' ''').fetchall():
+                used = min(row['reserved'], estimate_output(row['text'], row['tokens']))
+                db.execute('UPDATE messages SET tokens=?, tokens_estimated=1 WHERE id=?', (used, row['id']))
+                db.execute('UPDATE chats SET remaining=? WHERE id=?', (row['reserved'] - used, row['chat_id']))
             db.execute("UPDATE messages SET status='interrupted' WHERE status='streaming'")
             db.execute('UPDATE chats SET active=0, reserved=0 WHERE active=1')
 
@@ -88,7 +102,7 @@ class Store:
             result['active'] = bool(result['active'])
             if messages:
                 result['messages'] = [dict(r) for r in db.execute(
-                    'SELECT id, role, text, tokens, status FROM messages WHERE chat_id=? ORDER BY id',
+                    'SELECT id, role, text, tokens, status, tokens_estimated FROM messages WHERE chat_id=? ORDER BY id',
                     (chat_id,))]
             return result
 
@@ -124,15 +138,15 @@ class Store:
             return dict(history=previous, prompt=chat['system_prompt'], allowance=allowance,
                         reply_id=reply_id, user_id=user_id, input_tokens=input_tokens)
 
-    def checkpoint(self, reply_id, text):
+    def checkpoint(self, reply_id, text, reported=0):
         with self.db() as db:
-            db.execute('UPDATE messages SET text=? WHERE id=?', (text, reply_id))
+            db.execute('UPDATE messages SET text=?, tokens=MAX(tokens, ?) WHERE id=?', (text, reported or 0, reply_id))
 
-    def finish(self, chat_id, turn, text, output_tokens, status):
+    def finish(self, chat_id, turn, text, output_tokens, status, estimated=False):
         used = max(0, min(turn['allowance'], output_tokens))
         with self.db() as db:
-            db.execute('UPDATE messages SET text=?, tokens=?, status=? WHERE id=?',
-                       (text, used, status, turn['reply_id']))
+            db.execute('UPDATE messages SET text=?, tokens=?, status=?, tokens_estimated=? WHERE id=?',
+                       (text, used, status, int(estimated), turn['reply_id']))
             db.execute('UPDATE chats SET remaining=?, active=0, reserved=0 WHERE id=?',
                        (turn['allowance'] - used, chat_id))
 

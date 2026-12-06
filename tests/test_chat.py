@@ -33,8 +33,14 @@ class FakeGemini:
         try:
             if self.mode == 'quota':
                 raise ProviderError('A_SECRET_KEY_MUST_NOT_LEAK')
+            if self.mode == 'unavailable' or (self.mode == 'unavailable_once' and len(self.calls) == 1):
+                error = ProviderError('upstream unavailable')
+                error.code = 503
+                raise error
             if self.mode == 'network':
                 raise TimeoutError('unknown upstream usage')
+            if self.mode == 'empty':
+                return
             if self.mode == 'slow':
                 await asyncio.sleep(60)
             if self.mode == 'limit':
@@ -43,6 +49,11 @@ class FakeGemini:
             if self.mode == 'no_usage':
                 yield Chunk(text='partial')
                 return
+            if self.mode in ('partial_error', 'partial_slow', 'partial_usage_error'):
+                yield Chunk(text='partial', output_tokens=9 if self.mode == 'partial_usage_error' else None)
+                if self.mode == 'partial_slow':
+                    await asyncio.sleep(60)
+                raise TimeoutError('partial stream interrupted')
             yield Chunk(text='ok', output_tokens=2)
             yield Chunk(text='!', output_tokens=3, finish='STOP')
         finally:
@@ -77,24 +88,24 @@ class ChatTests(unittest.TestCase):
 
     def test_chat_isolation_and_budget_not_recharged_for_history(self):
         a, b = self.new(), self.new()
-        self.assertEqual(a['remaining'], 1500)
+        self.assertEqual(a['remaining'], 2000)
         self.assertEqual(a['messages'], [])
         self.assertNotIn('system_prompt', a)
         response = self.send(a, 'hello')
         self.assertIn('event: delta', response.text)
         self.assertIn('event: done', response.text)
-        self.assertEqual(self.get(a)['remaining'], 1492)  # 1500 - 5 - 3
+        self.assertEqual(self.get(a)['remaining'], 1992)  # 2000 - 5 - 3
         self.send(a, 'next')
-        self.assertEqual(self.get(a)['remaining'], 1485)  # only new 4 + 3
+        self.assertEqual(self.get(a)['remaining'], 1985)  # only new 4 + 3
         self.assertEqual(len(self.provider.calls[1]['history']), 2)
         self.send(b, 'new')
         self.assertEqual(self.provider.calls[2]['history'], [])
-        self.assertEqual(self.get(b)['remaining'], 1494)
+        self.assertEqual(self.get(b)['remaining'], 1994)
 
     def test_output_cap_is_remaining_after_input_and_stops_iterator(self):
         self.provider.mode = 'limit'
         chat = self.new()
-        response = self.send(chat, 'a' * 1490)
+        response = self.send(chat, 'a' * 1990)
         self.assertEqual(self.provider.calls[0]['allowance'], 10)
         self.assertEqual(self.get(chat)['remaining'], 0)
         self.assertEqual(self.get(chat)['messages'][-1]['status'], 'budget')
@@ -105,22 +116,22 @@ class ChatTests(unittest.TestCase):
 
     def test_input_can_exhaust_budget_without_calling_generation(self):
         chat = self.new()
-        self.send(chat, 'a' * 1500)
+        self.send(chat, 'a' * 2000)
         self.assertEqual(self.get(chat)['remaining'], 0)
         self.assertEqual(self.provider.calls, [])
 
     def test_reject_oversized_input_without_consuming_budget(self):
         chat = self.new()
-        response = self.send(chat, 'a' * 1501)
+        response = self.send(chat, 'a' * 2001)
         self.assertEqual(response.status_code, 422)
-        self.assertEqual(self.get(chat)['remaining'], 1500)
+        self.assertEqual(self.get(chat)['remaining'], 2000)
         self.assertEqual(self.get(chat)['messages'], [])
 
     def test_draft_count_does_not_consume_tokens(self):
         chat = self.new()
         count = self.client.post('/api/tokens', json={'text': 'example'}).json()
         self.assertEqual(count, {'tokens': 7, 'exact': True})
-        self.assertEqual(self.get(chat)['remaining'], 1500)
+        self.assertEqual(self.get(chat)['remaining'], 2000)
 
     def test_quota_error_refunds_and_hides_provider_error(self):
         self.provider.mode = 'quota'
@@ -128,24 +139,93 @@ class ChatTests(unittest.TestCase):
         response = self.send(chat, 'hello')
         self.assertIn('event: error', response.text)
         self.assertNotIn('A_SECRET_KEY', response.text)
-        self.assertEqual(self.get(chat)['remaining'], 1500)
+        self.assertEqual(self.get(chat)['remaining'], 2000)
         self.assertFalse(self.get(chat)['active'])
         self.assertEqual(self.get(chat)['messages'], [])
 
-    def test_missing_usage_does_not_refund_uncertain_output(self):
+    def test_missing_usage_estimates_received_text_and_returns_unused_reservation(self):
         self.provider.mode = 'no_usage'
         chat = self.new()
         response = self.send(chat, 'hi')
-        self.assertEqual(self.get(chat)['remaining'], 0)
+        self.assertEqual(self.get(chat)['remaining'], 1996)  # input 2 + estimated output 2
+        self.assertEqual(self.get(chat)['messages'][-1]['tokens_estimated'], 1)
         self.assertIn('"uncertain": true', response.text)
 
-    def test_network_timeout_before_first_chunk_keeps_reservation(self):
+    def test_partial_failure_can_continue_and_preserves_partial_history(self):
+        self.provider.mode = 'partial_error'
+        chat = self.new()
+        response = self.send(chat, 'hi')
+        saved = self.get(chat)
+        self.assertEqual(saved['remaining'], 1996)
+        self.assertEqual(saved['messages'][-1]['text'], 'partial')
+        self.assertEqual(saved['messages'][-1]['status'], 'error')
+        self.assertFalse(saved['active'])
+        self.assertIn('"uncertain": true', response.text)
+        self.provider.mode = 'normal'
+        self.send(chat, 'continue')
+        self.assertEqual(self.get(chat)['remaining'], 1985)
+        self.assertEqual(self.provider.calls[-1]['history'][-1]['text'], 'partial')
+
+    def test_partial_failure_never_refunds_reported_output_usage(self):
+        self.provider.mode = 'partial_usage_error'
+        chat = self.new()
+        self.send(chat, 'hi')
+        self.assertEqual(self.get(chat)['remaining'], 1989)
+        self.assertEqual(self.get(chat)['messages'][-1]['tokens'], 9)
+
+    def test_stop_after_partial_text_estimates_instead_of_exhausting_budget(self):
+        self.provider.mode = 'partial_slow'
+        chat = self.new()
+        sender = threading.Thread(target=lambda: self.send(chat, 'hi'))
+        sender.start()
+        # Wait for the persisted checkpoint, rather than just generator entry.
+        import time
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline:
+            messages = self.get(chat)['messages']
+            if messages and messages[-1]['text'] == 'partial':
+                break
+            time.sleep(0.01)
+        else:
+            self.fail('No partial checkpoint')
+        self.client.post(f"/api/chats/{chat['id']}/stop")
+        sender.join(timeout=4)
+        self.assertFalse(sender.is_alive())
+        self.assertTrue(self.provider.closed_stream)
+        self.assertEqual(self.get(chat)['remaining'], 1996)
+
+    def test_service_unavailable_refunds_unanswered_turn(self):
+        self.provider.mode = 'unavailable'
+        chat = self.new()
+        response = self.send(chat, 'hi')
+        self.assertIn('(503)', response.text)
+        self.assertIn('"retryable": true', response.text)
+        self.assertEqual(self.get(chat)['remaining'], 2000)
+        self.assertEqual(self.get(chat)['messages'], [])
+        self.assertEqual(len(self.provider.calls), 2)
+
+    def test_retry_503_records_both_requests_and_charges_one_answer(self):
+        self.provider.mode = 'unavailable_once'
+        chat = self.new()
+        response = self.send(chat, 'hi')
+        self.assertNotIn('event: error', response.text)
+        self.assertEqual(len(self.provider.calls), 2)
+        self.assertEqual(self.provider.calls[0], self.provider.calls[1])
+        self.assertEqual(self.client.get('/api/usage').json()['requests'], 2)
+        self.assertEqual(self.get(chat)['remaining'], 1995)
+        self.assertEqual(len(self.get(chat)['messages']), 2)
+
+    def test_network_timeout_before_first_chunk_refunds_and_allows_retry(self):
         self.provider.mode = 'network'
         chat = self.new()
         response = self.send(chat, 'hi')
-        self.assertEqual(self.get(chat)['remaining'], 0)
+        self.assertEqual(self.get(chat)['remaining'], 2000)
         self.assertFalse(self.get(chat)['active'])
-        self.assertIn('"uncertain": true', response.text)
+        self.assertEqual(self.get(chat)['messages'], [])
+        self.assertIn('"retryable": true', response.text)
+        self.provider.mode = 'normal'
+        self.assertIn('event: done', self.send(chat, 'hi').text)
+        self.assertEqual(self.get(chat)['remaining'], 1995)
 
     def test_stop_cancels_pending_upstream_read_and_duplicate_send_rejected(self):
         self.provider.mode = 'slow'
@@ -160,9 +240,18 @@ class ChatTests(unittest.TestCase):
         sender.join(timeout=4)
         self.assertFalse(sender.is_alive(), 'Stop did not interrupt upstream read')
         self.assertTrue(self.provider.closed_stream)
-        self.assertEqual(self.get(chat)['messages'][-1]['status'], 'stopped')
-        self.assertEqual(self.get(chat)['remaining'], 0)
+        self.assertEqual(self.get(chat)['messages'], [])
+        self.assertEqual(self.get(chat)['remaining'], 2000)
+        self.assertIn('"retryable": true', results[0].text)
         self.assertEqual(len(self.provider.calls), 1)
+
+    def test_empty_stream_refunds_unanswered_turn(self):
+        self.provider.mode = 'empty'
+        chat = self.new()
+        response = self.send(chat, 'hi')
+        self.assertEqual(self.get(chat)['remaining'], 2000)
+        self.assertEqual(self.get(chat)['messages'], [])
+        self.assertIn('"retryable": true', response.text)
 
     def test_cross_origin_mutations_blocked(self):
         response = self.client.post('/api/chats', headers={'Origin': 'https://untrusted.example'})
@@ -198,14 +287,25 @@ class ChatTests(unittest.TestCase):
         chat = self.new()
         self.send(chat, 'hello')
         store = Store(self.settings.database)
-        self.assertEqual(store.get(chat['id'])['remaining'], 1492)
+        self.assertEqual(store.get(chat['id'])['remaining'], 1992)
         turn = store.reserve(chat['id'], 'pending', 7)
         with self.assertRaises(ChatError):
             store.reserve(chat['id'], 'duplicate', 9)
         recovered = Store(self.settings.database).get(chat['id'])
-        self.assertEqual(recovered['remaining'], 0)
+        self.assertEqual(recovered['remaining'], 1985)
         self.assertFalse(recovered['active'])
         self.assertEqual(recovered['messages'][-1]['status'], 'interrupted')
+
+    def test_restart_after_partial_text_restores_unused_credits(self):
+        chat = self.new()
+        store = Store(self.settings.database)
+        turn = store.reserve(chat['id'], 'hi', 2)
+        store.checkpoint(turn['reply_id'], 'partial', 9)
+        recovered = Store(self.settings.database).get(chat['id'])
+        self.assertEqual(recovered['remaining'], 1989)
+        self.assertEqual(recovered['messages'][-1]['tokens'], 9)
+        self.assertEqual(recovered['messages'][-1]['tokens_estimated'], 1)
+        self.assertEqual(Store(self.settings.database).get(chat['id'])['remaining'], 1989)
 
 
 if __name__ == '__main__':

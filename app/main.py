@@ -3,6 +3,7 @@ from collections import OrderedDict
 from contextlib import asynccontextmanager, suppress
 import json
 import math
+import logging
 from urllib.parse import urlsplit
 
 from fastapi import FastAPI, Request
@@ -13,7 +14,7 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from .config import ROOT, load_settings
 from .gemini import Gemini, public_error
-from .store import ChatError, Store
+from .store import ChatError, Store, estimate_output
 
 
 class TextInput(BaseModel):
@@ -153,6 +154,24 @@ def create_app(settings=None, provider=None):
         stop = asyncio.Event()
         stops[chat_id] = stop
 
+        async def read_answer():
+            for attempt in range(2):
+                store.record_generation(settings.model)
+                upstream = backend.stream(turn['history'], body.text, turn['allowance'], turn['prompt'])
+                received = False
+                try:
+                    async for chunk in upstream:
+                        received = True
+                        yield chunk
+                    return
+                except Exception as exc:
+                    if received or attempt or getattr(exc, 'code', None) != 503:
+                        raise
+                    logging.getLogger(__name__).info('Retrying Gemini once after HTTP 503')
+                finally:
+                    await upstream.aclose()
+                await asyncio.sleep(1)
+
         async def generate():
             text = ''
             used = None
@@ -164,15 +183,13 @@ def create_app(settings=None, provider=None):
             next_chunk = None
             stop_task = None
             error_message = None
-            started = False
             try:
                 yield event('start', input_tokens=input_tokens,
                             remaining=turn['allowance'], max_output_tokens=turn['allowance'])
                 if turn['allowance'] == 0:
                     used, status = 0, 'budget'
                 else:
-                    store.record_generation(settings.model)
-                    stream = backend.stream(turn['history'], body.text, turn['allowance'], turn['prompt'])
+                    stream = read_answer()
                     stop_task = asyncio.create_task(stop.wait())
                     while True:
                         if stop.is_set() or await request.is_disconnected():
@@ -187,12 +204,11 @@ def create_app(settings=None, provider=None):
                             chunk = next_chunk.result()
                         except StopAsyncIteration:
                             break
-                        started = True
                         text += chunk.text
                         if chunk.output_tokens is not None:
                             used = max(used or 0, chunk.output_tokens)
                         finish = chunk.finish or finish
-                        store.checkpoint(turn['reply_id'], text)
+                        store.checkpoint(turn['reply_id'], text, used)
                         if chunk.text:
                             yield event('delta', text=chunk.text)
                         if used is not None:
@@ -204,10 +220,13 @@ def create_app(settings=None, provider=None):
                 status, uncertain = 'stopped', True
                 raise
             except Exception as exc:
+                # Never log provider bodies, prompts or credentials.
+                logging.getLogger(__name__).warning('Gemini stream failed: type=%s code=%s',
+                                                   type(exc).__name__, getattr(exc, 'code', None))
                 status = 'error'
-                # Explicit rejection: generation never began. A timeout/network loss
-                # may hide already-generated output, even before its first chunk.
-                refundable_error = not started and getattr(exc, 'code', None) in (400, 401, 403, 404, 429)
+                # Practice credits follow the answer received by the user. Refund
+                # an unanswered failed turn when Gemini supplied no output usage.
+                refundable_error = not text and not used
                 uncertain = not refundable_error
                 error_message = public_error(exc)
             finally:
@@ -221,18 +240,24 @@ def create_app(settings=None, provider=None):
                 if stream:
                     with suppress(Exception, asyncio.CancelledError):
                         await stream.aclose()
-                if status == 'error' and refundable_error:
+                if status == 'complete' and turn['allowance'] and not text and not used:
+                    status = 'error'
+                    error_message = 'Gemini kết thúc mà chưa trả nội dung. Anh có thể gửi lại.'
+                if status in ('error', 'stopped') and not text and not used:
+                    refundable_error = True
+                    uncertain = False
+                if refundable_error:
                     store.rollback(chat_id, turn)
                 else:
                     if uncertain or used is None:
-                        used = turn['allowance']
+                        used = min(turn['allowance'], estimate_output(text, used))
                         uncertain = turn['allowance'] > 0
-                    store.finish(chat_id, turn, text, used, status)
+                    store.finish(chat_id, turn, text, used, status, estimated=uncertain)
                 stops.pop(chat_id, None)
             if error_message:
                 yield event('error', message=error_message)
             yield event('done', chat=store.get(chat_id), status=status, uncertain=uncertain,
-                        finish_reason=finish)
+                        finish_reason=finish, retryable=refundable_error)
 
         return StreamingResponse(generate(), media_type='text/event-stream', headers={
             'Cache-Control': 'no-cache', 'X-Accel-Buffering': 'no',
